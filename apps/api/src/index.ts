@@ -150,6 +150,7 @@ import {
   addSecondsToNow,
   getAccessTokensForLocation,
   getCompanyOAuthInstallationForLocation,
+  refreshCompanyOAuthTokensDueSoon,
   refreshOAuthAccessTokensForLocation
 } from "./ghl-oauth-location-token.js";
 import { fetchSelectionLocationRows, rowsToNullableSelectionSet } from "./workspace-selection-db.js";
@@ -6036,6 +6037,14 @@ function toCustomFields(value: unknown): ContactOnDemandDetails["customFields"] 
 export default {
   fetch: app.fetch,
   async scheduled(event: { scheduledTime: number }, env: Env, _ctx: ExecutionContext) {
+    try {
+      const db = createDb(env.DATABASE_URL);
+      const summary = await refreshCompanyOAuthTokensDueSoon(env, db);
+      console.log("[scheduled.ghl_company_oauth.refresh]", summary);
+    } catch (error) {
+      console.warn("[scheduled.ghl_company_oauth.refresh.failed]", error);
+    }
+
     try {
       const raw = env.LOCATION_NAME_CRON_BATCH?.trim();
       if (raw && raw !== "0") {
