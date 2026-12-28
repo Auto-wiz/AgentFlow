@@ -1,10 +1,15 @@
-import { agencies, ghlOAuthInstallations, locations } from "@agentflow/db";
+import { agencies, ghlOAuthInstallations, ghlPaymentOrders, locations } from "@agentflow/db";
 import type { AgentFlowDb } from "@agentflow/db";
-import { and, desc, eq, or, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
 
 import { ghlJwtScopeIncludesSaas, pickCompanyTypedAccessTokens } from "./ghl-access-token-claims.js";
 import { pickFirstUsableGhlCompanyId, usableGhlCompanyId } from "./ghl-company-id.js";
-import { companyAccessTokenNeedsScheduledRefresh } from "./ghl-oauth-company-refresh.js";
+import {
+  companyAccessTokenIsUsable,
+  companyAccessTokenNeedsScheduledRefresh,
+  companyOAuthRefreshFailureShouldAlert,
+  formatCompanyOAuthRefreshFailureMessage
+} from "./ghl-oauth-company-refresh.js";
 
 /** Bindings touched by OAuth token retrieval (compatible with Workers `Env` in index.ts). */
 export type GhlOAuthTokenEnv = {
@@ -17,6 +22,8 @@ export type GhlOAuthRefreshCredentialEnv = GhlOAuthTokenEnv & {
   GHL_CLIENT_ID?: string;
   GHL_CLIENT_SECRET?: string;
   GHL_OAUTH_USER_TYPE?: string;
+  /** Slack workflow trigger. POST body is `{ "message": "..." }`. Leave unset to skip alerts. */
+  SLACK_CHARGE_FAILURE_WEBHOOK_URL?: string;
 };
 
 function asRecord(value: unknown): Record<string, any> | null {
@@ -170,6 +177,7 @@ async function getCompanyOAuthInstallationsForLocationInternal(db: AgentFlowDb, 
     try {
       return await db
         .select({
+          id: ghlOAuthInstallations.id,
           companyId: ghlOAuthInstallations.companyId,
           locationId: ghlOAuthInstallations.locationId,
           userType: ghlOAuthInstallations.userType,
@@ -252,6 +260,7 @@ async function getRecentCompanyOAuthInstallations(db: AgentFlowDb, limit = 5) {
   const safeLimit = Math.max(1, Math.min(limit, 20));
   return db
     .select({
+      id: ghlOAuthInstallations.id,
       companyId: ghlOAuthInstallations.companyId,
       locationId: ghlOAuthInstallations.locationId,
       userType: ghlOAuthInstallations.userType,
@@ -278,7 +287,8 @@ export function normalizeOAuthUserType(value: string | null) {
 export async function refreshGhlAccessTokenWithRefreshToken(
   env: GhlOAuthRefreshCredentialEnv,
   refreshToken: string,
-  installationUserType: string | null
+  installationUserType: string | null,
+  options?: { fallbackUserType?: boolean }
 ) {
   const clientId = env.GHL_CLIENT_ID?.trim();
   const clientSecret = env.GHL_CLIENT_SECRET?.trim();
@@ -291,7 +301,8 @@ export async function refreshGhlAccessTokenWithRefreshToken(
     stringOrNull(installationUserType) ?? env.GHL_OAUTH_USER_TYPE ?? "Company"
   );
   const fallbackUserType = configuredUserType === "Company" ? "Location" : "Company";
-  const userTypeAttempts = [configuredUserType, fallbackUserType];
+  const userTypeAttempts =
+    options?.fallbackUserType === false ? [configuredUserType] : [configuredUserType, fallbackUserType];
   let lastFailure: { status: number; userType: string; message: string | null } | null = null;
 
   for (const userType of userTypeAttempts) {
@@ -369,6 +380,212 @@ export type CompanyOAuthRefreshCronSummary = {
   missingCredentials: boolean;
 };
 
+type CompanyRefreshMode = "scheduled" | "if-expired";
+
+type CompanyRefreshResult = {
+  ok: boolean;
+  refreshed: boolean;
+};
+
+const companyRefreshFlights = new Map<string, Promise<CompanyRefreshResult>>();
+
+async function readCompanyInstallation(db: AgentFlowDb, installationId: string) {
+  const [row] = await db
+    .select({
+      id: ghlOAuthInstallations.id,
+      companyId: ghlOAuthInstallations.companyId,
+      refreshToken: ghlOAuthInstallations.refreshToken,
+      userType: ghlOAuthInstallations.userType,
+      expiresAt: ghlOAuthInstallations.expiresAt
+    })
+    .from(ghlOAuthInstallations)
+    .where(eq(ghlOAuthInstallations.id, installationId))
+    .limit(1);
+  return row ?? null;
+}
+
+function companyRefreshNeeded(
+  mode: CompanyRefreshMode,
+  expiresAt: Date | null | undefined,
+  now = new Date()
+) {
+  if (mode === "scheduled") return companyAccessTokenNeedsScheduledRefresh(expiresAt, now);
+  return !companyAccessTokenIsUsable(expiresAt, now);
+}
+
+async function releaseOrderTransactionBackoff(db: AgentFlowDb, companyId: string) {
+  const agencyId = companyId.trim();
+  if (!agencyId) return;
+  const now = new Date();
+  await db
+    .update(ghlPaymentOrders)
+    .set({
+      transactionSyncAfter: now,
+      updatedAt: now
+    })
+    .where(
+      and(
+        isNull(ghlPaymentOrders.transactionSyncedAt),
+        eq(ghlPaymentOrders.isDeleted, false),
+        sql`${ghlPaymentOrders.transactionSyncAfter} > ${now}`,
+        sql`exists (
+          select 1
+          from locations
+          inner join agencies on agencies.id = locations.agency_id
+          where locations.id = ${ghlPaymentOrders.locationId}
+            and agencies.ghl_agency_id = ${agencyId}
+        )`
+      )
+    );
+}
+
+async function notifyCompanyOAuthRefreshFailure(
+  env: GhlOAuthRefreshCredentialEnv,
+  input: {
+    companyId: string | null;
+    expiresAt: Date | null;
+    reason: string;
+  }
+) {
+  console.error("[ghl.oauth.company_refresh.failed]", {
+    companyId: input.companyId,
+    expiresAt: input.expiresAt?.toISOString?.() ?? null,
+    reason: input.reason
+  });
+  if (!companyOAuthRefreshFailureShouldAlert(input.expiresAt)) return;
+
+  const webhookUrl = env.SLACK_CHARGE_FAILURE_WEBHOOK_URL?.trim();
+  if (!webhookUrl) {
+    console.warn("[ghl.oauth.company_refresh.alert_skipped]", "SLACK_CHARGE_FAILURE_WEBHOOK_URL is not set");
+    return;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(webhookUrl);
+  } catch {
+    console.warn("[ghl.oauth.company_refresh.alert_skipped]", "webhook URL is invalid");
+    return;
+  }
+  if (parsed.protocol !== "https:") {
+    console.warn("[ghl.oauth.company_refresh.alert_skipped]", "webhook URL must be https");
+    return;
+  }
+
+  try {
+    const response = await fetch(parsed.toString(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message: formatCompanyOAuthRefreshFailureMessage(input)
+      }),
+      signal: AbortSignal.timeout(5_000)
+    });
+    if (!response.ok) {
+      console.warn("[ghl.oauth.company_refresh.alert_failed]", response.status);
+    }
+  } catch (error) {
+    console.warn(
+      "[ghl.oauth.company_refresh.alert_failed]",
+      error instanceof Error ? error.message : "slack_request_failed"
+    );
+  }
+}
+
+async function refreshCompanyInstallation(
+  env: GhlOAuthRefreshCredentialEnv,
+  db: AgentFlowDb,
+  installationId: string,
+  mode: CompanyRefreshMode
+): Promise<CompanyRefreshResult> {
+  const current = await readCompanyInstallation(db, installationId);
+  if (!current) return { ok: false, refreshed: false };
+  if (!companyRefreshNeeded(mode, current.expiresAt)) {
+    return { ok: companyAccessTokenIsUsable(current.expiresAt), refreshed: false };
+  }
+
+  const refreshToken = current.refreshToken?.trim();
+  if (!refreshToken) {
+    await notifyCompanyOAuthRefreshFailure(env, {
+      companyId: current.companyId,
+      expiresAt: current.expiresAt,
+      reason: "Refresh token is missing"
+    });
+    return { ok: false, refreshed: false };
+  }
+
+  const refreshed = await refreshGhlAccessTokenWithRefreshToken(env, refreshToken, "Company", {
+    fallbackUserType: false
+  });
+  if (!refreshed) {
+    const latest = await readCompanyInstallation(db, installationId);
+    if (latest && companyAccessTokenIsUsable(latest.expiresAt) && latest.refreshToken !== refreshToken) {
+      return { ok: true, refreshed: false };
+    }
+    await notifyCompanyOAuthRefreshFailure(env, {
+      companyId: current.companyId,
+      expiresAt: current.expiresAt,
+      reason: "HighLevel rejected the refresh"
+    });
+    return { ok: false, refreshed: false };
+  }
+
+  const saved = await db
+    .update(ghlOAuthInstallations)
+    .set({
+      accessToken: refreshed.accessToken,
+      refreshToken: refreshed.refreshToken,
+      expiresAt: addSecondsToNow(refreshed.expiresIn),
+      updatedAt: new Date()
+    })
+    .where(
+      and(eq(ghlOAuthInstallations.id, current.id), eq(ghlOAuthInstallations.refreshToken, refreshToken))
+    )
+    .returning({ id: ghlOAuthInstallations.id });
+
+  if (saved.length === 0) {
+    const latest = await readCompanyInstallation(db, installationId);
+    return {
+      ok: Boolean(latest && companyAccessTokenIsUsable(latest.expiresAt)),
+      refreshed: false
+    };
+  }
+
+  if (current.companyId) {
+    await releaseOrderTransactionBackoff(db, current.companyId);
+  }
+  return { ok: true, refreshed: true };
+}
+
+async function refreshCompanyInstallationLocked(
+  env: GhlOAuthRefreshCredentialEnv,
+  db: AgentFlowDb,
+  installationId: string,
+  mode: CompanyRefreshMode
+): Promise<CompanyRefreshResult> {
+  const existing = companyRefreshFlights.get(installationId);
+  if (existing) return existing;
+  const flight = refreshCompanyInstallation(env, db, installationId, mode).finally(() => {
+    companyRefreshFlights.delete(installationId);
+  });
+  companyRefreshFlights.set(installationId, flight);
+  return flight;
+}
+
+async function refreshCompanyInstallations(
+  env: GhlOAuthRefreshCredentialEnv,
+  db: AgentFlowDb,
+  installations: Array<{ id: string }>,
+  mode: CompanyRefreshMode
+) {
+  let refreshedCount = 0;
+  for (const installation of installations) {
+    const result = await refreshCompanyInstallationLocked(env, db, installation.id, mode);
+    if (result.refreshed) refreshedCount += 1;
+  }
+  return refreshedCount;
+}
+
 /**
  * Renew agency Company tokens before they expire.
  * Runs even when every subaccount already has a Stripe customer, and refreshes one install at a time
@@ -414,52 +631,17 @@ export async function refreshCompanyOAuthTokensDueSoon(
     }
 
     summary.due += 1;
-    const [current] = await db
-      .select({
-        id: ghlOAuthInstallations.id,
-        refreshToken: ghlOAuthInstallations.refreshToken,
-        userType: ghlOAuthInstallations.userType,
-        expiresAt: ghlOAuthInstallations.expiresAt
-      })
-      .from(ghlOAuthInstallations)
-      .where(eq(ghlOAuthInstallations.id, installation.id))
-      .limit(1);
-
-    if (!current || !companyAccessTokenNeedsScheduledRefresh(current.expiresAt, new Date())) {
+    const result = await refreshCompanyInstallationLocked(env, db, installation.id, "scheduled");
+    if (result.refreshed) {
+      summary.refreshed += 1;
+      continue;
+    }
+    if (result.ok) {
       summary.skipped += 1;
       summary.due -= 1;
       continue;
     }
-
-    const refreshToken = current.refreshToken?.trim();
-    if (!refreshToken) {
-      summary.failed += 1;
-      console.warn("[ghl.oauth.company_refresh.missing_refresh_token]", {
-        companyId: installation.companyId
-      });
-      continue;
-    }
-
-    const refreshed = await refreshGhlAccessTokenWithRefreshToken(env, refreshToken, current.userType);
-    if (!refreshed) {
-      summary.failed += 1;
-      console.warn("[ghl.oauth.company_refresh.failed]", {
-        companyId: installation.companyId,
-        expiresAt: current.expiresAt?.toISOString?.() ?? null
-      });
-      continue;
-    }
-
-    await db
-      .update(ghlOAuthInstallations)
-      .set({
-        accessToken: refreshed.accessToken,
-        refreshToken: refreshed.refreshToken,
-        expiresAt: addSecondsToNow(refreshed.expiresIn),
-        updatedAt: new Date()
-      })
-      .where(eq(ghlOAuthInstallations.id, current.id));
-    summary.refreshed += 1;
+    summary.failed += 1;
   }
 
   return summary;
@@ -514,7 +696,8 @@ export async function refreshLocationOAuthAccessTokens(
 }
 
 /**
- * Rotate access tokens via refresh_token for Location + Agency Company installs scoped to `ghlLocationId`.
+ * Rotate Location OAuth rows for one subaccount.
+ * Company tokens refresh only when the stored access token is already expired.
  */
 export async function refreshOAuthAccessTokensForLocation(
   env: GhlOAuthRefreshCredentialEnv,
@@ -527,65 +710,25 @@ export async function refreshOAuthAccessTokensForLocation(
     return 0;
   }
 
-  const [locationWithAgency] = await db
-    .select({
-      ghlAgencyId: agencies.ghlAgencyId
-    })
-    .from(locations)
-    .innerJoin(agencies, eq(locations.agencyId, agencies.id))
-    .where(eq(locations.ghlLocationId, ghlLocationId))
-    .limit(1);
-
-  const filters = [eq(ghlOAuthInstallations.locationId, ghlLocationId)];
-  if (locationWithAgency?.ghlAgencyId) {
-    filters.push(
-      and(
-        eq(ghlOAuthInstallations.companyId, locationWithAgency.ghlAgencyId),
-        eq(ghlOAuthInstallations.userType, "Company")
-      )!
-    );
-  }
-
-  let installations = await db
+  const installations = await db
     .select({
       id: ghlOAuthInstallations.id,
       refreshToken: ghlOAuthInstallations.refreshToken,
       userType: ghlOAuthInstallations.userType
     })
     .from(ghlOAuthInstallations)
-    .where(or(...filters))
+    .where(
+      and(eq(ghlOAuthInstallations.locationId, ghlLocationId), eq(ghlOAuthInstallations.userType, "Location"))
+    )
     .orderBy(desc(ghlOAuthInstallations.updatedAt))
-    .limit(8);
-
-  const companyInstallations = await db
-    .select({
-      id: ghlOAuthInstallations.id,
-      refreshToken: ghlOAuthInstallations.refreshToken,
-      userType: ghlOAuthInstallations.userType
-    })
-    .from(ghlOAuthInstallations)
-    .where(eq(ghlOAuthInstallations.userType, "Company"))
-    .orderBy(desc(ghlOAuthInstallations.updatedAt))
-    .limit(8);
-  const seenInstallationIds = new Set(installations.map((row) => row.id));
-  for (const installation of companyInstallations) {
-    if (seenInstallationIds.has(installation.id)) {
-      continue;
-    }
-    seenInstallationIds.add(installation.id);
-    installations.push(installation);
-  }
+    .limit(3);
 
   let refreshedCount = 0;
   for (const installation of installations) {
-    const rt = installation.refreshToken?.trim();
-    if (!rt) {
-      continue;
-    }
-    const refreshed = await refreshGhlAccessTokenWithRefreshToken(env, rt, installation.userType);
-    if (!refreshed) {
-      continue;
-    }
+    const refreshToken = installation.refreshToken?.trim();
+    if (!refreshToken) continue;
+    const refreshed = await refreshGhlAccessTokenWithRefreshToken(env, refreshToken, installation.userType);
+    if (!refreshed) continue;
     await db
       .update(ghlOAuthInstallations)
       .set({
@@ -598,10 +741,13 @@ export async function refreshOAuthAccessTokensForLocation(
     refreshedCount += 1;
   }
 
+  const companyInstallations = await getCompanyOAuthInstallationsForLocationInternal(db, ghlLocationId);
+  refreshedCount += await refreshCompanyInstallations(env, db, companyInstallations, "if-expired");
+
   return refreshedCount;
 }
 
-/** Rotate Company OAuth rows for a GHL agency id (used when catalog sync has no location row yet). */
+/** Refresh Company OAuth rows for a GHL agency id only when the access token is expired. */
 export async function refreshOAuthAccessTokensForCompany(
   env: GhlOAuthRefreshCredentialEnv,
   db: AgentFlowDb,
@@ -620,9 +766,7 @@ export async function refreshOAuthAccessTokensForCompany(
 
   const installations = await db
     .select({
-      id: ghlOAuthInstallations.id,
-      refreshToken: ghlOAuthInstallations.refreshToken,
-      userType: ghlOAuthInstallations.userType
+      id: ghlOAuthInstallations.id
     })
     .from(ghlOAuthInstallations)
     .where(
@@ -631,29 +775,7 @@ export async function refreshOAuthAccessTokensForCompany(
     .orderBy(desc(ghlOAuthInstallations.updatedAt))
     .limit(8);
 
-  let refreshedCount = 0;
-  for (const installation of installations) {
-    const rt = installation.refreshToken?.trim();
-    if (!rt) {
-      continue;
-    }
-    const refreshed = await refreshGhlAccessTokenWithRefreshToken(env, rt, installation.userType);
-    if (!refreshed) {
-      continue;
-    }
-    await db
-      .update(ghlOAuthInstallations)
-      .set({
-        accessToken: refreshed.accessToken,
-        refreshToken: refreshed.refreshToken,
-        expiresAt: addSecondsToNow(refreshed.expiresIn),
-        updatedAt: new Date()
-      })
-      .where(eq(ghlOAuthInstallations.id, installation.id));
-    refreshedCount += 1;
-  }
-
-  return refreshedCount;
+  return refreshCompanyInstallations(env, db, installations, "if-expired");
 }
 
 /**
@@ -673,6 +795,24 @@ export async function getCompanyAccessTokensForGhlCompanyId(
 
   const credentialEnv = env as GhlOAuthRefreshCredentialEnv;
   if (options?.preemptiveOAuthRefresh === true) {
+    const cid = credentialEnv.GHL_CLIENT_ID?.trim();
+    const csec = credentialEnv.GHL_CLIENT_SECRET?.trim();
+    if (cid && csec) {
+      await refreshOAuthAccessTokensForCompany(credentialEnv, db, companyId);
+    }
+  }
+
+  const expiredInstalls = await db
+    .select({
+      id: ghlOAuthInstallations.id,
+      expiresAt: ghlOAuthInstallations.expiresAt
+    })
+    .from(ghlOAuthInstallations)
+    .where(
+      and(eq(ghlOAuthInstallations.companyId, companyId), eq(ghlOAuthInstallations.userType, "Company"))
+    )
+    .limit(8);
+  if (expiredInstalls.some((row) => !companyAccessTokenIsUsable(row.expiresAt))) {
     const cid = credentialEnv.GHL_CLIENT_ID?.trim();
     const csec = credentialEnv.GHL_CLIENT_SECRET?.trim();
     if (cid && csec) {
@@ -789,10 +929,23 @@ export async function getAccessTokensForLocation(
     return Array.from(tokenCandidates);
   }
 
-  const companyInstallations = [
+  let companyInstallations = [
     ...(await getCompanyOAuthInstallationsForLocationInternal(db, ghlLocationId)),
     ...(hydrateBatch ? [] : await getRecentCompanyOAuthInstallations(db, 5))
   ];
+  if (companyInstallations.some((row) => !companyAccessTokenIsUsable(row.expiresAt))) {
+    const cid = credentialEnv.GHL_CLIENT_ID?.trim();
+    const csec = credentialEnv.GHL_CLIENT_SECRET?.trim();
+    if (cid && csec) {
+      await refreshCompanyInstallations(credentialEnv, db, companyInstallations, "if-expired");
+      companyInstallations.splice(
+        0,
+        companyInstallations.length,
+        ...(await getCompanyOAuthInstallationsForLocationInternal(db, ghlLocationId)),
+        ...(hydrateBatch ? [] : await getRecentCompanyOAuthInstallations(db, 5))
+      );
+    }
+  }
   const seenCompanyTokens = new Set<string>();
   let hydrateBatchExchangeBudget = hydrateBatch ? 2 : 500;
   for (const installation of companyInstallations) {
@@ -875,8 +1028,7 @@ export async function getCompanyAccessTokensForGhlLocation(
 
   let companyInstallations = await loadCompanyInstallations();
   let tokenCandidates = collectCompanyAccessTokens(companyInstallations);
-  const shouldRefreshCompanyTokens =
-    canRefresh && (options?.preemptiveOAuthRefresh === true || tokenCandidates.size === 0);
+  const shouldRefreshCompanyTokens = canRefresh && tokenCandidates.size === 0;
 
   if (shouldRefreshCompanyTokens) {
     const companyIds = new Set<string>();
