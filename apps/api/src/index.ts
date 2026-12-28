@@ -205,6 +205,11 @@ type Env = {
   FRONTEND_BASE_URL?: string;
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
+  /**
+   * Slack workflow trigger for a failed Stripe client charge or agency OAuth refresh.
+   * POST `{ "message": "..." }`. Set with `wrangler secret put SLACK_CHARGE_FAILURE_WEBHOOK_URL`.
+   */
+  SLACK_CHARGE_FAILURE_WEBHOOK_URL?: string;
   /** When unset or not true/1/yes, POST …/charge and …/retry return 503 (sync/billing still work). */
   CLIENT_CHARGES_CHARGING_ENABLED?: string;
   MESSAGE_QUEUE: Queue<NormalizedGhlWebhookEvent>;
